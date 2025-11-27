@@ -2,6 +2,13 @@
 """
 Entrena una red neuronal recurrente (LSTM) para detectar gestos múltiples
 usando los tensores de esqueleto extraídos de videos.
+
+ESTRUCTURA DEL TENSOR:
+- Cabeza: nose_x, nose_y, yaw, pitch, roll (5 valores)
+- Brazos: codo, muñeca, index de cada brazo = 6 joints x 3 coords = 18 valores
+- Total: 23 features por frame
+
+VERSIÓN ROBUSTA: Modelo más grande, data augmentation, entrenamiento exhaustivo.
 """
 
 import numpy as np
@@ -9,12 +16,71 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
+from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, OneCycleLR
 from pathlib import Path
 import json
+import random
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, confusion_matrix
 import matplotlib.pyplot as plt
 from tqdm import tqdm
+
+# Importar configuración de features desde process_videos
+from process_videos import (
+    NUM_FEATURES, NUM_ARM_JOINTS, HEAD_POSE_MULTIPLIER,
+    ARM_LANDMARK_NAMES, FEATURE_NAMES
+)
+
+# Tamaño de input: NUM_FEATURES (head + arms)
+INPUT_SIZE = NUM_FEATURES  # 5 + 18 = 23
+
+# ============================================================================
+# CONFIGURACIÓN DE ENTRENAMIENTO ROBUSTO
+# ============================================================================
+
+TRAINING_CONFIG = {
+    # Arquitectura del modelo (más grande y profundo)
+    'hidden_size': 512,          # 128 -> 256
+    'num_layers': 4,             # 2 -> 4 capas LSTM
+    'num_attention_heads': 8,    # Multi-head attention
+    'fc_hidden_sizes': [512, 256, 128],  # Capas FC más profundas
+    'dropout': 0.2,              # Más dropout para regularización
+
+    # Entrenamiento
+    'epochs': 200,             # Más épocas
+    'batch_size': 128,            # Batch más grande
+    'learning_rate': 0.00008,     # LR inicial más bajo
+    'weight_decay': 1e-4,        # L2 regularization
+    'gradient_clip': 1.0,        # Gradient clipping
+    'patience': 15,             # Más paciencia para early stopping
+    'label_smoothing': 0.1,      # Label smoothing
+
+    # Data augmentation
+    'augmentation': {
+        'enabled': True,
+        'time_warp_prob': 0.3,       # Probabilidad de time warping
+        'time_warp_factor': 0.2,     # Factor de warping temporal
+        'noise_prob': 0.4,           # Probabilidad de añadir ruido
+        'noise_std': 0.02,           # Desviación estándar del ruido
+        'scale_prob': 0.3,           # Probabilidad de escalado
+        'scale_range': (0.9, 1.1),   # Rango de escalado
+        'rotation_prob': 0.3,        # Probabilidad de rotación 2D
+        'rotation_range': (-15, 15), # Grados de rotación
+        'dropout_joints_prob': 0.2,  # Probabilidad de dropout de joints
+        'dropout_joints_rate': 0.1,  # Porcentaje de joints a dropear
+        'time_mask_prob': 0.2,       # Probabilidad de enmascarar frames
+        'time_mask_ratio': 0.1,      # Ratio de frames a enmascarar
+    },
+
+    # Scheduler
+    'scheduler': 'cosine_warm_restarts',  # 'cosine_warm_restarts' o 'onecycle'
+    'warmup_epochs': 10,
+    'T_0': 50,                   # Período inicial para cosine annealing
+    'T_mult': 2,                 # Multiplicador del período
+
+    # Mixup augmentation
+    'mixup_alpha': 0.2,          # Alpha para mixup (0 = desactivado)
+}
 
 # Estados disponibles
 STATES = [
@@ -32,19 +98,170 @@ STATES = [
 ]
 
 
-class SkeletonDataset(Dataset):
-    """Dataset de tensores de esqueleto para PyTorch"""
+class SkeletonAugmentation:
+    """Data augmentation para secuencias de features (head pose + brazos)"""
 
-    def __init__(self, tensor_files, labels, max_frames=None):
+    def __init__(self, config):
+        self.config = config
+        self.enabled = config.get('enabled', False)
+
+    def __call__(self, tensor):
+        """
+        Aplica augmentations al tensor [frames, NUM_FEATURES]
+
+        Args:
+            tensor: numpy array [frames, 33] con estructura:
+                    [0-2]: head pose (yaw, pitch, roll)
+                    [3-32]: brazos (10 joints * 3 coords)
+
+        Returns:
+            tensor augmentado
+        """
+        if not self.enabled:
+            return tensor
+
+        tensor = tensor.copy()
+
+        # Time warping (estirar/comprimir tiempo)
+        if random.random() < self.config.get('time_warp_prob', 0):
+            tensor = self._time_warp(tensor)
+
+        # Añadir ruido gaussiano
+        if random.random() < self.config.get('noise_prob', 0):
+            tensor = self._add_noise(tensor)
+
+        # Escalado de brazos (no head pose)
+        if random.random() < self.config.get('scale_prob', 0):
+            tensor = self._scale_arms(tensor)
+
+        # Rotación 2D de brazos (en plano XY)
+        if random.random() < self.config.get('rotation_prob', 0):
+            tensor = self._rotate_arms_2d(tensor)
+
+        # Dropout de features aleatorias
+        if random.random() < self.config.get('dropout_joints_prob', 0):
+            tensor = self._dropout_features(tensor)
+
+        # Enmascarar frames temporales
+        if random.random() < self.config.get('time_mask_prob', 0):
+            tensor = self._time_mask(tensor)
+
+        return tensor
+
+    def _time_warp(self, tensor):
+        """Warping temporal: estirar o comprimir la secuencia"""
+        factor = self.config.get('time_warp_factor', 0.2)
+        scale = 1.0 + random.uniform(-factor, factor)
+
+        num_frames = tensor.shape[0]
+        new_num_frames = int(num_frames * scale)
+
+        if new_num_frames < 2:
+            return tensor
+
+        # Interpolar a nueva longitud
+        old_indices = np.linspace(0, num_frames - 1, new_num_frames)
+        new_tensor = np.zeros((new_num_frames, tensor.shape[1]))
+
+        for f in range(tensor.shape[1]):
+            new_tensor[:, f] = np.interp(
+                old_indices,
+                np.arange(num_frames),
+                tensor[:, f]
+            )
+
+        return new_tensor
+
+    def _add_noise(self, tensor):
+        """Añade ruido gaussiano"""
+        std = self.config.get('noise_std', 0.02)
+        noise = np.random.normal(0, std, tensor.shape)
+        # Solo añadir ruido donde hay datos válidos (no NaN/0)
+        mask = ~np.isnan(tensor) & (tensor != 0)
+        tensor[mask] += noise[mask]
+        return tensor
+
+    def _scale_arms(self, tensor):
+        """Escalado de coordenadas de brazos (índices 3-32)"""
+        scale_range = self.config.get('scale_range', (0.9, 1.1))
+        scale = random.uniform(scale_range[0], scale_range[1])
+        # Solo escalar brazos, no head pose
+        tensor[:, 3:] = tensor[:, 3:] * scale
+        return tensor
+
+    def _rotate_arms_2d(self, tensor):
+        """Rotación de brazos en el plano XY"""
+        angle_range = self.config.get('rotation_range', (-15, 15))
+        angle = random.uniform(angle_range[0], angle_range[1])
+        angle_rad = np.radians(angle)
+
+        cos_a, sin_a = np.cos(angle_rad), np.sin(angle_rad)
+
+        # Rotar cada joint de brazos (10 joints, cada uno con x,y,z)
+        for joint_idx in range(NUM_ARM_JOINTS):
+            base_idx = 3 + joint_idx * 3  # Offset de 3 por head pose
+            x_idx = base_idx
+            y_idx = base_idx + 1
+
+            for frame in range(tensor.shape[0]):
+                x, y = tensor[frame, x_idx], tensor[frame, y_idx]
+                if not np.isnan(x) and not np.isnan(y):
+                    tensor[frame, x_idx] = cos_a * x - sin_a * y
+                    tensor[frame, y_idx] = sin_a * x + cos_a * y
+
+        return tensor
+
+    def _dropout_features(self, tensor):
+        """Dropout aleatorio de features"""
+        dropout_rate = self.config.get('dropout_joints_rate', 0.1)
+
+        # Dropout de joints de brazos completos (3 features por joint)
+        num_joints = NUM_ARM_JOINTS
+        num_dropout = int(num_joints * dropout_rate)
+
+        if num_dropout > 0:
+            joints_to_drop = random.sample(range(num_joints), num_dropout)
+            for joint_idx in joints_to_drop:
+                base_idx = 3 + joint_idx * 3
+                tensor[:, base_idx:base_idx + 3] = 0.0
+
+        return tensor
+
+    def _time_mask(self, tensor):
+        """Enmascara frames consecutivos (como SpecAugment)"""
+        mask_ratio = self.config.get('time_mask_ratio', 0.1)
+        num_frames = tensor.shape[0]
+        mask_length = int(num_frames * mask_ratio)
+
+        if mask_length > 0 and num_frames > mask_length:
+            start = random.randint(0, num_frames - mask_length)
+            tensor[start:start + mask_length, :] = 0.0
+
+        return tensor
+
+
+class SkeletonDataset(Dataset):
+    """Dataset de tensores de esqueleto para PyTorch con data augmentation"""
+
+    def __init__(self, tensor_files, labels, max_frames=None, augmentation=None, training=True):
         """
         Args:
             tensor_files: Lista de rutas a archivos .npy
             labels: Lista de labels (índices de clase)
             max_frames: Máximo número de frames (para padding/truncate)
+            augmentation: Configuración de augmentation
+            training: Si es True, aplica augmentation
         """
         self.tensor_files = tensor_files
         self.labels = labels
         self.max_frames = max_frames
+        self.training = training
+
+        # Inicializar augmentation
+        if augmentation is not None and training:
+            self.augmentation = SkeletonAugmentation(augmentation)
+        else:
+            self.augmentation = None
 
         # Calcular max_frames automáticamente si no se especifica
         if self.max_frames is None:
@@ -62,23 +279,25 @@ class SkeletonDataset(Dataset):
         return len(self.tensor_files)
 
     def __getitem__(self, idx):
-        # Cargar tensor [frames, 25, 3]
+        # Cargar tensor [frames, NUM_FEATURES] - ya viene aplanado
         tensor = np.load(self.tensor_files[idx])
 
-        # Aplanar joints: [frames, 25, 3] -> [frames, 75]
-        tensor_flat = tensor.reshape(tensor.shape[0], -1)
+        # Aplicar augmentation si está habilitado
+        if self.augmentation is not None:
+            tensor = self.augmentation(tensor)
 
-        # Reemplazar NaN con 0 (joints no detectados)
-        tensor_flat = np.nan_to_num(tensor_flat, nan=0.0)
+        # El tensor ya viene en formato [frames, NUM_FEATURES]
+        # Reemplazar NaN con 0 (features no detectadas)
+        tensor_clean = np.nan_to_num(tensor, nan=0.0)
 
         # Padding o truncate a max_frames
-        if tensor_flat.shape[0] < self.max_frames:
+        if tensor_clean.shape[0] < self.max_frames:
             # Padding con ceros
-            padding = np.zeros((self.max_frames - tensor_flat.shape[0], 75))
-            tensor_padded = np.vstack([tensor_flat, padding])
+            padding = np.zeros((self.max_frames - tensor_clean.shape[0], INPUT_SIZE))
+            tensor_padded = np.vstack([tensor_clean, padding])
         else:
             # Truncate
-            tensor_padded = tensor_flat[:self.max_frames]
+            tensor_padded = tensor_clean[:self.max_frames]
 
         # Convertir a tensor de PyTorch
         x = torch.FloatTensor(tensor_padded)
@@ -90,17 +309,50 @@ class SkeletonDataset(Dataset):
         return x, y, valid_length
 
 
-class GestureDetectorLSTM(nn.Module):
-    """Red neuronal recurrente para detectar gestos múltiples"""
+class MultiHeadSelfAttention(nn.Module):
+    """Multi-Head Self Attention para secuencias temporales"""
 
-    def __init__(self, input_size=75, hidden_size=128, num_layers=2, dropout=0.3, num_classes=11):
+    def __init__(self, embed_dim, num_heads, dropout=0.1):
+        super().__init__()
+        self.attention = nn.MultiheadAttention(
+            embed_dim=embed_dim,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True
+        )
+        self.layer_norm = nn.LayerNorm(embed_dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # Self-attention con residual connection
+        attn_out, _ = self.attention(x, x, x)
+        x = self.layer_norm(x + self.dropout(attn_out))
+        return x
+
+
+class GestureDetectorLSTM(nn.Module):
+    """
+    Red neuronal recurrente robusta para detectar gestos múltiples.
+
+    Arquitectura:
+    - Input projection con BatchNorm
+    - Stacked Bidirectional LSTM
+    - Multi-Head Self Attention
+    - Deep fully connected layers con residual connections
+    """
+
+    def __init__(self, input_size=INPUT_SIZE, hidden_size=256, num_layers=4,
+                 dropout=0.4, num_classes=11, num_attention_heads=8,
+                 fc_hidden_sizes=None):
         """
         Args:
-            input_size: Número de features (25 joints * 3 coords = 75)
+            input_size: Número de features (NUM_JOINTS * 3 coords = 69)
             hidden_size: Tamaño de capa oculta LSTM
             num_layers: Número de capas LSTM
             dropout: Dropout rate
             num_classes: Número de clases a predecir
+            num_attention_heads: Número de cabezas de atención
+            fc_hidden_sizes: Lista de tamaños de capas FC
         """
         super(GestureDetectorLSTM, self).__init__()
 
@@ -108,9 +360,17 @@ class GestureDetectorLSTM(nn.Module):
         self.num_layers = num_layers
         self.num_classes = num_classes
 
-        # Capas LSTM bidireccionales
+        if fc_hidden_sizes is None:
+            fc_hidden_sizes = [512, 256, 128]
+
+        # Input projection con BatchNorm
+        self.input_bn = nn.BatchNorm1d(input_size)
+        self.input_projection = nn.Linear(input_size, hidden_size)
+        self.input_dropout = nn.Dropout(dropout * 0.5)
+
+        # Stacked Bidirectional LSTM
         self.lstm = nn.LSTM(
-            input_size=input_size,
+            input_size=hidden_size,
             hidden_size=hidden_size,
             num_layers=num_layers,
             batch_first=True,
@@ -118,16 +378,56 @@ class GestureDetectorLSTM(nn.Module):
             bidirectional=True
         )
 
-        # Capa de atención simple
-        self.attention = nn.Linear(hidden_size * 2, 1)
+        # Layer normalization después de LSTM
+        self.lstm_ln = nn.LayerNorm(hidden_size * 2)
 
-        # Capas fully connected
-        self.fc1 = nn.Linear(hidden_size * 2, 64)
-        self.dropout = nn.Dropout(dropout)
-        self.fc2 = nn.Linear(64, num_classes)
+        # Multi-Head Self Attention
+        self.self_attention = MultiHeadSelfAttention(
+            embed_dim=hidden_size * 2,
+            num_heads=num_attention_heads,
+            dropout=dropout
+        )
 
-        # Activaciones
-        self.relu = nn.ReLU()
+        # Segunda capa de atención para capturar patrones más complejos
+        self.self_attention2 = MultiHeadSelfAttention(
+            embed_dim=hidden_size * 2,
+            num_heads=num_attention_heads,
+            dropout=dropout
+        )
+
+        # Temporal pooling attention
+        self.temporal_attention = nn.Sequential(
+            nn.Linear(hidden_size * 2, hidden_size),
+            nn.Tanh(),
+            nn.Linear(hidden_size, 1)
+        )
+
+        # Deep fully connected layers con residual connections
+        fc_layers = []
+        prev_size = hidden_size * 2
+
+        for i, fc_size in enumerate(fc_hidden_sizes):
+            fc_layers.append(nn.Linear(prev_size, fc_size))
+            fc_layers.append(nn.LayerNorm(fc_size))
+            fc_layers.append(nn.GELU())  # GELU en lugar de ReLU
+            fc_layers.append(nn.Dropout(dropout))
+            prev_size = fc_size
+
+        self.fc_layers = nn.ModuleList(fc_layers)
+
+        # Capa final de clasificación
+        self.classifier = nn.Linear(fc_hidden_sizes[-1], num_classes)
+
+        # Inicialización de pesos
+        self._init_weights()
+
+    def _init_weights(self):
+        """Inicialización Xavier/Glorot para mejor convergencia"""
+        for name, param in self.named_parameters():
+            if 'weight' in name and len(param.shape) >= 2:
+                nn.init.xavier_uniform_(param)
+            elif 'bias' in name:
+                nn.init.zeros_(param)
 
     def forward(self, x, lengths=None):
         """
@@ -138,36 +438,94 @@ class GestureDetectorLSTM(nn.Module):
         Returns:
             output: Logits de clasificación [batch, num_classes]
         """
-        # LSTM
-        lstm_out, _ = self.lstm(x)  # [batch, seq_len, hidden_size*2]
+        batch_size, seq_len, _ = x.shape
 
-        # Atención simple sobre la secuencia
-        attention_weights = torch.softmax(self.attention(lstm_out), dim=1)
-        # Aplicar atención
-        context = torch.sum(attention_weights * lstm_out, dim=1)  # [batch, hidden_size*2]
+        # Input projection con BatchNorm
+        x_reshaped = x.reshape(-1, x.shape[-1])  # [batch*seq, input_size]
+        x_bn = self.input_bn(x_reshaped)
+        x_proj = self.input_projection(x_bn)
+        x_proj = self.input_dropout(x_proj)
+        x_proj = x_proj.reshape(batch_size, seq_len, -1)  # [batch, seq, hidden]
 
-        # Fully connected layers
-        out = self.fc1(context)
-        out = self.relu(out)
-        out = self.dropout(out)
-        out = self.fc2(out)  # [batch, num_classes]
+        # LSTM bidireccional
+        lstm_out, _ = self.lstm(x_proj)  # [batch, seq_len, hidden_size*2]
+        lstm_out = self.lstm_ln(lstm_out)
 
-        return out
+        # Multi-Head Self Attention (2 capas)
+        attn_out = self.self_attention(lstm_out)
+        attn_out = self.self_attention2(attn_out)
+
+        # Temporal pooling con atención
+        attention_weights = torch.softmax(self.temporal_attention(attn_out), dim=1)
+        context = torch.sum(attention_weights * attn_out, dim=1)  # [batch, hidden_size*2]
+
+        # Deep FC layers
+        out = context
+        for layer in self.fc_layers:
+            out = layer(out)
+
+        # Clasificación final
+        logits = self.classifier(out)
+
+        return logits
+
+
+class LabelSmoothingCrossEntropy(nn.Module):
+    """Cross Entropy con Label Smoothing para mejor generalización"""
+
+    def __init__(self, smoothing=0.1):
+        super().__init__()
+        self.smoothing = smoothing
+
+    def forward(self, pred, target):
+        n_classes = pred.size(-1)
+        log_preds = torch.log_softmax(pred, dim=-1)
+
+        # Crear targets suavizados
+        with torch.no_grad():
+            true_dist = torch.zeros_like(log_preds)
+            true_dist.fill_(self.smoothing / (n_classes - 1))
+            true_dist.scatter_(1, target.unsqueeze(1), 1.0 - self.smoothing)
+
+        return torch.mean(torch.sum(-true_dist * log_preds, dim=-1))
+
+
+def mixup_data(x, y, alpha=0.2):
+    """Mixup: mezcla ejemplos de entrenamiento para regularización"""
+    if alpha > 0:
+        lam = np.random.beta(alpha, alpha)
+    else:
+        lam = 1
+
+    batch_size = x.size(0)
+    index = torch.randperm(batch_size).to(x.device)
+
+    mixed_x = lam * x + (1 - lam) * x[index, :]
+    y_a, y_b = y, y[index]
+
+    return mixed_x, y_a, y_b, lam
+
+
+def mixup_criterion(criterion, pred, y_a, y_b, lam):
+    """Loss function para mixup"""
+    return lam * criterion(pred, y_a) + (1 - lam) * criterion(pred, y_b)
 
 
 class GestureDetectorTrainer:
-    """Entrenador para el modelo de detección de gestos"""
+    """Entrenador robusto para el modelo de detección de gestos"""
 
-    def __init__(self, model, device='cuda' if torch.cuda.is_available() else 'cpu'):
+    def __init__(self, model, config=None, device='cuda' if torch.cuda.is_available() else 'cpu'):
         self.model = model.to(device)
         self.device = device
+        self.config = config or TRAINING_CONFIG
         self.train_losses = []
         self.val_losses = []
         self.train_accs = []
         self.val_accs = []
+        self.learning_rates = []
 
-    def train_epoch(self, train_loader, optimizer, criterion):
-        """Entrena una época"""
+    def train_epoch(self, train_loader, optimizer, criterion, mixup_alpha=0.0):
+        """Entrena una época con mixup opcional"""
         self.model.train()
         total_loss = 0
         correct = 0
@@ -177,22 +535,41 @@ class GestureDetectorTrainer:
         for x, y, lengths in pbar:
             x, y = x.to(self.device), y.to(self.device).squeeze()
 
-            # Forward pass
-            optimizer.zero_grad()
-            outputs = self.model(x, lengths)
-            loss = criterion(outputs, y)
+            # Aplicar mixup si está habilitado
+            if mixup_alpha > 0:
+                x, y_a, y_b, lam = mixup_data(x, y, mixup_alpha)
+                optimizer.zero_grad()
+                outputs = self.model(x, lengths)
+                loss = mixup_criterion(criterion, outputs, y_a, y_b, lam)
+            else:
+                optimizer.zero_grad()
+                outputs = self.model(x, lengths)
+                loss = criterion(outputs, y)
 
             # Backward pass
             loss.backward()
+
+            # Gradient clipping
+            gradient_clip = self.config.get('gradient_clip', 0)
+            if gradient_clip > 0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
+
             optimizer.step()
 
             # Métricas
             total_loss += loss.item()
             predictions = torch.argmax(outputs, dim=1)
-            correct += (predictions == y).sum().item()
+
+            if mixup_alpha > 0:
+                # Para mixup, usar y_a para calcular accuracy aproximado
+                correct += (lam * (predictions == y_a).float() +
+                           (1 - lam) * (predictions == y_b).float()).sum().item()
+            else:
+                correct += (predictions == y).sum().item()
+
             total += y.size(0)
 
-            pbar.set_postfix({'loss': loss.item(), 'acc': correct/total})
+            pbar.set_postfix({'loss': f'{loss.item():.4f}', 'acc': f'{correct/total:.4f}'})
 
         avg_loss = total_loss / len(train_loader)
         accuracy = correct / total
@@ -228,65 +605,151 @@ class GestureDetectorTrainer:
 
         return avg_loss, accuracy, all_preds, all_labels
 
-    def train(self, train_loader, val_loader, epochs=300, lr=0.001, patience=10):
+    def train(self, train_loader, val_loader, epochs=None, lr=None, patience=None):
         """
-        Entrena el modelo completo
+        Entrena el modelo con configuración robusta
 
         Args:
             train_loader: DataLoader de entrenamiento
             val_loader: DataLoader de validación
-            epochs: Número de épocas
-            lr: Learning rate
-            patience: Paciencia para early stopping
+            epochs: Número de épocas (usa config si no se especifica)
+            lr: Learning rate (usa config si no se especifica)
+            patience: Paciencia para early stopping (usa config si no se especifica)
         """
-        criterion = nn.CrossEntropyLoss()
-        optimizer = optim.Adam(self.model.parameters(), lr=lr)
-        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode='min', patience=5, factor=0.5
+        # Usar configuración global si no se especifican parámetros
+        epochs = epochs or self.config['epochs']
+        lr = lr or self.config['learning_rate']
+        patience = patience or self.config['patience']
+        weight_decay = self.config.get('weight_decay', 0)
+        label_smoothing = self.config.get('label_smoothing', 0)
+        mixup_alpha = self.config.get('mixup_alpha', 0)
+
+        # Criterion con label smoothing
+        if label_smoothing > 0:
+            criterion = LabelSmoothingCrossEntropy(smoothing=label_smoothing)
+        else:
+            criterion = nn.CrossEntropyLoss()
+
+        # Optimizer con weight decay (L2 regularization)
+        optimizer = optim.AdamW(
+            self.model.parameters(),
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=(0.9, 0.999)
         )
 
+        # Scheduler avanzado
+        scheduler_type = self.config.get('scheduler', 'cosine_warm_restarts')
+        if scheduler_type == 'cosine_warm_restarts':
+            scheduler = CosineAnnealingWarmRestarts(
+                optimizer,
+                T_0=self.config.get('T_0', 50),
+                T_mult=self.config.get('T_mult', 2),
+                eta_min=lr * 0.01
+            )
+        elif scheduler_type == 'onecycle':
+            scheduler = OneCycleLR(
+                optimizer,
+                max_lr=lr * 10,
+                epochs=epochs,
+                steps_per_epoch=len(train_loader),
+                pct_start=0.1,
+                anneal_strategy='cos'
+            )
+        else:
+            scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer, mode='min', patience=10, factor=0.5
+            )
+
         best_val_loss = float('inf')
+        best_val_acc = 0
         patience_counter = 0
 
-        print(f"\nEntrenando en {self.device}")
-        print(f"Épocas: {epochs}, Learning rate: {lr}, Patience: {patience}")
-        print("=" * 60)
+        print(f"\n{'=' * 70}")
+        print("ENTRENAMIENTO ROBUSTO")
+        print(f"{'=' * 70}")
+        print(f"Dispositivo: {self.device}")
+        print(f"Épocas: {epochs}")
+        print(f"Learning rate: {lr}")
+        print(f"Weight decay: {weight_decay}")
+        print(f"Label smoothing: {label_smoothing}")
+        print(f"Mixup alpha: {mixup_alpha}")
+        print(f"Gradient clipping: {self.config.get('gradient_clip', 0)}")
+        print(f"Scheduler: {scheduler_type}")
+        print(f"Patience: {patience}")
+        print(f"{'=' * 70}")
 
         for epoch in range(epochs):
-            print(f"\nÉpoca {epoch+1}/{epochs}")
+            current_lr = optimizer.param_groups[0]['lr']
+            self.learning_rates.append(current_lr)
 
-            # Entrenar
-            train_loss, train_acc = self.train_epoch(train_loader, optimizer, criterion)
+            print(f"\nÉpoca {epoch+1}/{epochs} | LR: {current_lr:.6f}")
+
+            # Entrenar con mixup
+            train_loss, train_acc = self.train_epoch(
+                train_loader, optimizer, criterion, mixup_alpha
+            )
             self.train_losses.append(train_loss)
             self.train_accs.append(train_acc)
 
-            # Validar
-            val_loss, val_acc, _, _ = self.validate(val_loader, criterion)
+            # Validar (sin mixup)
+            val_criterion = nn.CrossEntropyLoss()  # Validación sin label smoothing
+            val_loss, val_acc, _, _ = self.validate(val_loader, val_criterion)
             self.val_losses.append(val_loss)
             self.val_accs.append(val_acc)
 
-            # Scheduler
-            scheduler.step(val_loss)
+            # Actualizar scheduler
+            if scheduler_type == 'onecycle':
+                pass  # OneCycleLR se actualiza en cada step
+            elif scheduler_type == 'cosine_warm_restarts':
+                scheduler.step()
+            else:
+                scheduler.step(val_loss)
 
-            print(f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f}")
-            print(f"Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}")
+            print(f"Train Loss: {train_loss:.4f} | Train Acc: {train_acc:.4f}")
+            print(f"Val Loss: {val_loss:.4f} | Val Acc: {val_acc:.4f}")
 
-            # Early stopping
+            # Guardar mejor modelo (por loss y por accuracy)
+            improved = False
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
-                patience_counter = 0
-                # Guardar mejor modelo
+                improved = True
                 torch.save(self.model.state_dict(), 'models/best_gesture_detector.pth')
-                print("✓ Mejor modelo guardado")
+                print("✓ Mejor modelo guardado (loss)")
+
+            if val_acc > best_val_acc:
+                best_val_acc = val_acc
+                improved = True
+                torch.save(self.model.state_dict(), 'models/best_gesture_detector_acc.pth')
+                print("✓ Mejor modelo guardado (accuracy)")
+
+            # Early stopping
+            if improved:
+                patience_counter = 0
             else:
                 patience_counter += 1
                 if patience_counter >= patience:
-                    print(f"\nEarly stopping después de {epoch+1} épocas")
+                    print(f"\n⚠ Early stopping después de {epoch+1} épocas")
                     break
+
+            # Guardar checkpoint cada 50 épocas
+            if (epoch + 1) % 50 == 0:
+                torch.save({
+                    'epoch': epoch,
+                    'model_state_dict': self.model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'train_loss': train_loss,
+                    'val_loss': val_loss,
+                }, f'models/checkpoint_epoch_{epoch+1}.pth')
+                print(f"✓ Checkpoint guardado (época {epoch+1})")
 
         # Cargar mejor modelo
         self.model.load_state_dict(torch.load('models/best_gesture_detector.pth'))
-        print("\n✓ Entrenamiento completado")
+        print(f"\n{'=' * 70}")
+        print("✓ ENTRENAMIENTO COMPLETADO")
+        print(f"Mejor Val Loss: {best_val_loss:.4f}")
+        print(f"Mejor Val Acc: {best_val_acc:.4f}")
+        print(f"{'=' * 70}")
 
     def plot_history(self, save_path='models/training_history.png'):
         """Grafica el historial de entrenamiento"""
@@ -413,14 +876,29 @@ def load_dataset(tensors_folder='training-tensors'):
 
 
 def main():
-    """Función principal de entrenamiento"""
+    """Función principal de entrenamiento robusto"""
 
     # Crear carpeta de modelos
     Path('models').mkdir(exist_ok=True)
 
-    print("=" * 60)
-    print("ENTRENAMIENTO DE DETECTOR DE GESTOS MULTI-CLASE")
-    print("=" * 60)
+    print("=" * 70)
+    print("ENTRENAMIENTO ROBUSTO DE DETECTOR DE GESTOS MULTI-CLASE")
+    print("=" * 70)
+
+    # Mostrar configuración
+    print("\nConfiguración de entrenamiento:")
+    print(f"  Hidden size: {TRAINING_CONFIG['hidden_size']}")
+    print(f"  LSTM layers: {TRAINING_CONFIG['num_layers']}")
+    print(f"  Attention heads: {TRAINING_CONFIG['num_attention_heads']}")
+    print(f"  FC layers: {TRAINING_CONFIG['fc_hidden_sizes']}")
+    print(f"  Dropout: {TRAINING_CONFIG['dropout']}")
+    print(f"  Epochs: {TRAINING_CONFIG['epochs']}")
+    print(f"  Batch size: {TRAINING_CONFIG['batch_size']}")
+    print(f"  Learning rate: {TRAINING_CONFIG['learning_rate']}")
+    print(f"  Weight decay: {TRAINING_CONFIG['weight_decay']}")
+    print(f"  Label smoothing: {TRAINING_CONFIG['label_smoothing']}")
+    print(f"  Mixup alpha: {TRAINING_CONFIG['mixup_alpha']}")
+    print(f"  Augmentation: {TRAINING_CONFIG['augmentation']['enabled']}")
 
     # Cargar dataset
     print("\n1. Cargando dataset...")
@@ -446,45 +924,69 @@ def main():
     print(f"  Val: {len(val_files)} videos")
     print(f"  Test: {len(test_files)} videos")
 
-    # Crear datasets
-    print("\n2. Creando datasets...")
-    train_dataset = SkeletonDataset(train_files, train_labels, max_frames=300)
-    val_dataset = SkeletonDataset(val_files, val_labels, max_frames=300)
-    test_dataset = SkeletonDataset(test_files, test_labels, max_frames=300)
+    # Crear datasets con augmentation
+    print("\n2. Creando datasets con data augmentation...")
+    train_dataset = SkeletonDataset(
+        train_files, train_labels, max_frames=300,
+        augmentation=TRAINING_CONFIG['augmentation'],
+        training=True
+    )
+    val_dataset = SkeletonDataset(
+        val_files, val_labels, max_frames=300,
+        augmentation=None,
+        training=False
+    )
+    test_dataset = SkeletonDataset(
+        test_files, test_labels, max_frames=300,
+        augmentation=None,
+        training=False
+    )
 
     print(f"Max frames: {train_dataset.max_frames}")
 
-    # Crear dataloaders
-    train_loader = DataLoader(train_dataset, batch_size=8, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=8, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=8, shuffle=False)
+    # Crear dataloaders con configuración robusta
+    batch_size = TRAINING_CONFIG['batch_size']
+    train_loader = DataLoader(
+        train_dataset, batch_size=batch_size, shuffle=True,
+        num_workers=4, pin_memory=True, drop_last=True
+    )
+    val_loader = DataLoader(
+        val_dataset, batch_size=batch_size, shuffle=False,
+        num_workers=4, pin_memory=True
+    )
+    test_loader = DataLoader(
+        test_dataset, batch_size=batch_size, shuffle=False,
+        num_workers=4, pin_memory=True
+    )
 
-    # Crear modelo
-    print("\n3. Creando modelo...")
+    # Crear modelo robusto
+    print("\n3. Creando modelo robusto...")
     num_classes = len(class_names)
     model = GestureDetectorLSTM(
-        input_size=75,       # 25 joints * 3 coords
-        hidden_size=128,
-        num_layers=2,
-        dropout=0.3,
-        num_classes=num_classes
+        input_size=INPUT_SIZE,
+        hidden_size=TRAINING_CONFIG['hidden_size'],
+        num_layers=TRAINING_CONFIG['num_layers'],
+        dropout=TRAINING_CONFIG['dropout'],
+        num_classes=num_classes,
+        num_attention_heads=TRAINING_CONFIG['num_attention_heads'],
+        fc_hidden_sizes=TRAINING_CONFIG['fc_hidden_sizes']
     )
 
     # Contar parámetros
     num_params = sum(p.numel() for p in model.parameters())
-    print(f"Parámetros del modelo: {num_params:,}")
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Parámetros totales: {num_params:,}")
+    print(f"Parámetros entrenables: {trainable_params:,}")
     print(f"Número de clases: {num_classes}")
 
-    # Entrenar
+    # Mostrar arquitectura
+    print("\nArquitectura del modelo:")
+    print(model)
+
+    # Entrenar con configuración robusta
     print("\n4. Entrenando modelo...")
-    trainer = GestureDetectorTrainer(model)
-    trainer.train(
-        train_loader,
-        val_loader,
-        epochs=300,
-        lr=0.001,
-        patience=50
-    )
+    trainer = GestureDetectorTrainer(model, config=TRAINING_CONFIG)
+    trainer.train(train_loader, val_loader)
 
     # Evaluar
     print("\n5. Evaluando modelo...")
@@ -493,23 +995,37 @@ def main():
     # Guardar historial
     trainer.plot_history()
 
-    # Guardar configuración del modelo
+    # Guardar configuración completa del modelo
     config = {
-        'input_size': 75,
-        'hidden_size': 128,
-        'num_layers': 2,
-        'dropout': 0.3,
+        'input_size': INPUT_SIZE,
+        'hidden_size': TRAINING_CONFIG['hidden_size'],
+        'num_layers': TRAINING_CONFIG['num_layers'],
+        'dropout': TRAINING_CONFIG['dropout'],
+        'num_attention_heads': TRAINING_CONFIG['num_attention_heads'],
+        'fc_hidden_sizes': TRAINING_CONFIG['fc_hidden_sizes'],
         'max_frames': train_dataset.max_frames,
         'num_params': num_params,
         'num_classes': num_classes,
-        'classes': class_names
+        'classes': class_names,
+        'num_features': NUM_FEATURES,
+        'num_arm_joints': NUM_ARM_JOINTS,
+        'head_pose_multiplier': HEAD_POSE_MULTIPLIER,
+        'feature_names': FEATURE_NAMES,
+        'arm_landmark_names': ARM_LANDMARK_NAMES,
+        'training_config': TRAINING_CONFIG
     }
 
     with open('models/model_config.json', 'w') as f:
         json.dump(config, f, indent=2)
 
-    print("\n✓ Modelo guardado en models/best_gesture_detector.pth")
-    print("✓ Configuración guardada en models/model_config.json")
+    print("\n" + "=" * 70)
+    print("ENTRENAMIENTO COMPLETADO")
+    print("=" * 70)
+    print("Archivos guardados:")
+    print("  - models/best_gesture_detector.pth (mejor loss)")
+    print("  - models/best_gesture_detector_acc.pth (mejor accuracy)")
+    print("  - models/model_config.json")
+    print("  - models/training_history.png")
     print("\nPara usar el modelo, ejecuta: python realtime_gesture_detector.py")
 
 

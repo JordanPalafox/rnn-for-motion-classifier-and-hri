@@ -98,7 +98,7 @@ Optimizer: Adam (lr=0.001)
 
 ```bash
 git clone <repository-url>
-cd generate-video-dataset
+cd rnn-for-motion-classifier-and-hri
 ```
 
 ### 2. Configurar Permisos de Cámara OAK-D
@@ -147,7 +147,7 @@ Salida esperada:
 ## Estructura del Proyecto
 
 ```
-generate-video-dataset/
+rnn-for-motion-classifier-and-hri/
 ├── README.md                          # Este archivo
 ├── GPU_SETUP.md                       # Documentación de configuración GPU
 ├── requirements.txt                   # Dependencias de Python
