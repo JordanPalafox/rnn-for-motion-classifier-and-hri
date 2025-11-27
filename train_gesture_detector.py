@@ -20,10 +20,27 @@ from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, OneCycleLR
 from pathlib import Path
 import json
 import random
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, StratifiedKFold
 from sklearn.metrics import classification_report, confusion_matrix
 import matplotlib.pyplot as plt
 from tqdm import tqdm
+
+# ============================================================================
+# SEMILLA GLOBAL PARA REPRODUCIBILIDAD
+# ============================================================================
+SEED = 42
+
+def set_seed(seed=SEED):
+    """Fija todas las semillas para reproducibilidad"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+set_seed(SEED)
 
 # Importar configuración de features desde process_videos
 from process_videos import (
@@ -39,47 +56,51 @@ INPUT_SIZE = NUM_FEATURES  # 5 + 18 = 23
 # ============================================================================
 
 TRAINING_CONFIG = {
-    # Arquitectura del modelo (más grande y profundo)
-    'hidden_size': 512,          # 128 -> 256
-    'num_layers': 4,             # 2 -> 4 capas LSTM
-    'num_attention_heads': 8,    # Multi-head attention
-    'fc_hidden_sizes': [512, 256, 128],  # Capas FC más profundas
-    'dropout': 0.2,              # Más dropout para regularización
+    # Arquitectura del modelo
+    'hidden_size': 512,
+    'num_layers': 3,
+    'num_attention_heads': 8,
+    'fc_hidden_sizes': [512, 256, 128],
+    'dropout': 0.2,
 
     # Entrenamiento
-    'epochs': 200,             # Más épocas
-    'batch_size': 128,            # Batch más grande
-    'learning_rate': 0.00008,     # LR inicial más bajo
-    'weight_decay': 1e-4,        # L2 regularization
-    'gradient_clip': 1.0,        # Gradient clipping
-    'patience': 15,             # Más paciencia para early stopping
-    'label_smoothing': 0.1,      # Label smoothing
+    'epochs': 500,
+    'batch_size': 16,
+    'learning_rate': 0.0005,
+    'weight_decay': 1e-5,
+    'gradient_clip': 1.0,
+    'patience': 100,
+    'label_smoothing': 0.05,
 
     # Data augmentation
     'augmentation': {
         'enabled': True,
-        'time_warp_prob': 0.3,       # Probabilidad de time warping
-        'time_warp_factor': 0.2,     # Factor de warping temporal
-        'noise_prob': 0.4,           # Probabilidad de añadir ruido
-        'noise_std': 0.02,           # Desviación estándar del ruido
-        'scale_prob': 0.3,           # Probabilidad de escalado
-        'scale_range': (0.9, 1.1),   # Rango de escalado
-        'rotation_prob': 0.3,        # Probabilidad de rotación 2D
-        'rotation_range': (-15, 15), # Grados de rotación
-        'dropout_joints_prob': 0.2,  # Probabilidad de dropout de joints
-        'dropout_joints_rate': 0.1,  # Porcentaje de joints a dropear
-        'time_mask_prob': 0.2,       # Probabilidad de enmascarar frames
-        'time_mask_ratio': 0.1,      # Ratio de frames a enmascarar
+        'time_warp_prob': 0.5,
+        'time_warp_factor': 0.2,
+        'noise_prob': 0.6,
+        'noise_std': 0.025,
+        'scale_prob': 0.5,
+        'scale_range': (0.85, 1.15),
+        'rotation_prob': 0.5,
+        'rotation_range': (-20, 20),
+        'dropout_joints_prob': 0.2,
+        'dropout_joints_rate': 0.1,
+        'time_mask_prob': 0.2,
+        'time_mask_ratio': 0.1,
     },
 
     # Scheduler
-    'scheduler': 'cosine_warm_restarts',  # 'cosine_warm_restarts' o 'onecycle'
+    'scheduler': 'onecycle',
     'warmup_epochs': 10,
-    'T_0': 50,                   # Período inicial para cosine annealing
-    'T_mult': 2,                 # Multiplicador del período
+    'T_0': 40,
+    'T_mult': 2,
 
-    # Mixup augmentation
-    'mixup_alpha': 0.2,          # Alpha para mixup (0 = desactivado)
+    # Mixup
+    'mixup_alpha': 0.15,
+
+    # Cross-validation
+    'use_kfold': True,           # Usar K-Fold Cross-Validation
+    'n_folds': 5,                # Número de folds (5 = cada fold tiene ~44 videos de test)
 }
 
 # Estados disponibles
@@ -533,7 +554,7 @@ class GestureDetectorTrainer:
 
         pbar = tqdm(train_loader, desc='Training')
         for x, y, lengths in pbar:
-            x, y = x.to(self.device), y.to(self.device).squeeze()
+            x, y = x.to(self.device), y.to(self.device).view(-1)
 
             # Aplicar mixup si está habilitado
             if mixup_alpha > 0:
@@ -587,7 +608,7 @@ class GestureDetectorTrainer:
 
         with torch.no_grad():
             for x, y, lengths in val_loader:
-                x, y = x.to(self.device), y.to(self.device).squeeze()
+                x, y = x.to(self.device), y.to(self.device).view(-1)
 
                 outputs = self.model(x, lengths)
                 loss = criterion(outputs, y)
@@ -876,13 +897,17 @@ def load_dataset(tensors_folder='training-tensors'):
 
 
 def main():
-    """Función principal de entrenamiento robusto"""
+    """Función principal de entrenamiento robusto con K-Fold CV opcional"""
+
+    # Resetear semilla para garantizar reproducibilidad
+    set_seed(SEED)
 
     # Crear carpeta de modelos
     Path('models').mkdir(exist_ok=True)
 
     print("=" * 70)
     print("ENTRENAMIENTO ROBUSTO DE DETECTOR DE GESTOS MULTI-CLASE")
+    print(f"Semilla para reproducibilidad: {SEED}")
     print("=" * 70)
 
     # Mostrar configuración
@@ -895,107 +920,253 @@ def main():
     print(f"  Epochs: {TRAINING_CONFIG['epochs']}")
     print(f"  Batch size: {TRAINING_CONFIG['batch_size']}")
     print(f"  Learning rate: {TRAINING_CONFIG['learning_rate']}")
-    print(f"  Weight decay: {TRAINING_CONFIG['weight_decay']}")
-    print(f"  Label smoothing: {TRAINING_CONFIG['label_smoothing']}")
-    print(f"  Mixup alpha: {TRAINING_CONFIG['mixup_alpha']}")
-    print(f"  Augmentation: {TRAINING_CONFIG['augmentation']['enabled']}")
+    print(f"  K-Fold CV: {TRAINING_CONFIG.get('use_kfold', False)}")
+    if TRAINING_CONFIG.get('use_kfold', False):
+        print(f"  N Folds: {TRAINING_CONFIG.get('n_folds', 5)}")
 
     # Cargar dataset
     print("\n1. Cargando dataset...")
     tensor_files, labels, class_names = load_dataset()
+    tensor_files = np.array(tensor_files)
+    labels = np.array(labels)
 
     # Verificar que hay datos
     unique_labels = set(labels)
     if len(unique_labels) < 2:
         print(f"\n⚠ Advertencia: Solo se encontró {len(unique_labels)} clase(s)")
-        print("Se necesitan al menos 2 clases para entrenar")
         return
 
-    # Split train/val/test (70/15/15)
-    train_files, temp_files, train_labels, temp_labels = train_test_split(
-        tensor_files, labels, test_size=0.3, random_state=42, stratify=labels
-    )
-    val_files, test_files, val_labels, test_labels = train_test_split(
-        temp_files, temp_labels, test_size=0.5, random_state=42, stratify=temp_labels
-    )
-
-    print(f"\nSplit del dataset:")
-    print(f"  Train: {len(train_files)} videos")
-    print(f"  Val: {len(val_files)} videos")
-    print(f"  Test: {len(test_files)} videos")
-
-    # Crear datasets con augmentation
-    print("\n2. Creando datasets con data augmentation...")
-    train_dataset = SkeletonDataset(
-        train_files, train_labels, max_frames=300,
-        augmentation=TRAINING_CONFIG['augmentation'],
-        training=True
-    )
-    val_dataset = SkeletonDataset(
-        val_files, val_labels, max_frames=300,
-        augmentation=None,
-        training=False
-    )
-    test_dataset = SkeletonDataset(
-        test_files, test_labels, max_frames=300,
-        augmentation=None,
-        training=False
-    )
-
-    print(f"Max frames: {train_dataset.max_frames}")
-
-    # Crear dataloaders con configuración robusta
-    batch_size = TRAINING_CONFIG['batch_size']
-    train_loader = DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True,
-        num_workers=4, pin_memory=True, drop_last=True
-    )
-    val_loader = DataLoader(
-        val_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=4, pin_memory=True
-    )
-    test_loader = DataLoader(
-        test_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=4, pin_memory=True
-    )
-
-    # Crear modelo robusto
-    print("\n3. Creando modelo robusto...")
     num_classes = len(class_names)
-    model = GestureDetectorLSTM(
-        input_size=INPUT_SIZE,
-        hidden_size=TRAINING_CONFIG['hidden_size'],
-        num_layers=TRAINING_CONFIG['num_layers'],
-        dropout=TRAINING_CONFIG['dropout'],
-        num_classes=num_classes,
-        num_attention_heads=TRAINING_CONFIG['num_attention_heads'],
-        fc_hidden_sizes=TRAINING_CONFIG['fc_hidden_sizes']
-    )
+    batch_size = TRAINING_CONFIG['batch_size']
 
-    # Contar parámetros
-    num_params = sum(p.numel() for p in model.parameters())
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Parámetros totales: {num_params:,}")
-    print(f"Parámetros entrenables: {trainable_params:,}")
-    print(f"Número de clases: {num_classes}")
+    def seed_worker(worker_id):
+        worker_seed = torch.initial_seed() % 2**32
+        np.random.seed(worker_seed)
+        random.seed(worker_seed)
 
-    # Mostrar arquitectura
-    print("\nArquitectura del modelo:")
-    print(model)
+    # ========================================================================
+    # K-FOLD CROSS-VALIDATION
+    # ========================================================================
+    if TRAINING_CONFIG.get('use_kfold', False):
+        n_folds = TRAINING_CONFIG.get('n_folds', 5)
+        print(f"\n{'='*70}")
+        print(f"USANDO {n_folds}-FOLD CROSS-VALIDATION")
+        print(f"Cada fold evalúa ~{len(labels)//n_folds} videos")
+        print(f"{'='*70}")
 
-    # Entrenar con configuración robusta
-    print("\n4. Entrenando modelo...")
-    trainer = GestureDetectorTrainer(model, config=TRAINING_CONFIG)
-    trainer.train(train_loader, val_loader)
+        skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=SEED)
 
-    # Evaluar
-    print("\n5. Evaluando modelo...")
-    trainer.evaluate(test_loader, class_names)
+        fold_results = []
+        all_preds = []
+        all_labels_list = []
 
-    # Guardar historial
-    trainer.plot_history()
+        for fold, (train_val_idx, test_idx) in enumerate(skf.split(tensor_files, labels)):
+            print(f"\n{'='*70}")
+            print(f"FOLD {fold+1}/{n_folds}")
+            print(f"{'='*70}")
+
+            set_seed(SEED + fold)
+
+            # Split train_val en train y val (85/15)
+            train_idx, val_idx = train_test_split(
+                train_val_idx, test_size=0.15, random_state=SEED,
+                stratify=labels[train_val_idx]
+            )
+
+            train_files_fold = tensor_files[train_idx].tolist()
+            train_labels_fold = labels[train_idx].tolist()
+            val_files_fold = tensor_files[val_idx].tolist()
+            val_labels_fold = labels[val_idx].tolist()
+            test_files_fold = tensor_files[test_idx].tolist()
+            test_labels_fold = labels[test_idx].tolist()
+
+            print(f"  Train: {len(train_files_fold)}, Val: {len(val_files_fold)}, Test: {len(test_files_fold)}")
+
+            # Crear datasets
+            train_dataset = SkeletonDataset(
+                train_files_fold, train_labels_fold, max_frames=300,
+                augmentation=TRAINING_CONFIG['augmentation'], training=True
+            )
+            val_dataset = SkeletonDataset(
+                val_files_fold, val_labels_fold, max_frames=300,
+                augmentation=None, training=False
+            )
+            test_dataset = SkeletonDataset(
+                test_files_fold, test_labels_fold, max_frames=300,
+                augmentation=None, training=False
+            )
+
+            g = torch.Generator()
+            g.manual_seed(SEED + fold)
+
+            train_loader = DataLoader(
+                train_dataset, batch_size=batch_size, shuffle=True,
+                num_workers=4, pin_memory=True, drop_last=True,
+                worker_init_fn=seed_worker, generator=g
+            )
+            val_loader = DataLoader(
+                val_dataset, batch_size=batch_size, shuffle=False,
+                num_workers=4, pin_memory=True
+            )
+            test_loader = DataLoader(
+                test_dataset, batch_size=batch_size, shuffle=False,
+                num_workers=4, pin_memory=True
+            )
+
+            # Crear modelo nuevo para cada fold
+            model = GestureDetectorLSTM(
+                input_size=INPUT_SIZE,
+                hidden_size=TRAINING_CONFIG['hidden_size'],
+                num_layers=TRAINING_CONFIG['num_layers'],
+                dropout=TRAINING_CONFIG['dropout'],
+                num_classes=num_classes,
+                num_attention_heads=TRAINING_CONFIG['num_attention_heads'],
+                fc_hidden_sizes=TRAINING_CONFIG['fc_hidden_sizes']
+            )
+
+            # Entrenar
+            trainer = GestureDetectorTrainer(model, config=TRAINING_CONFIG)
+            trainer.train(train_loader, val_loader)
+
+            # Evaluar
+            criterion = nn.CrossEntropyLoss()
+            test_loss, test_acc, preds, labels_fold = trainer.validate(test_loader, criterion)
+
+            fold_results.append({'fold': fold+1, 'test_acc': test_acc, 'test_loss': test_loss})
+            all_preds.extend(preds)
+            all_labels_list.extend(labels_fold)
+
+            print(f"\nFold {fold+1} - Test Accuracy: {test_acc:.4f}")
+
+        # Resultados finales de Cross-Validation
+        print(f"\n{'='*70}")
+        print("RESULTADOS K-FOLD CROSS-VALIDATION")
+        print(f"{'='*70}")
+
+        accs = [r['test_acc'] for r in fold_results]
+        print(f"\nAccuracy por fold:")
+        for r in fold_results:
+            print(f"  Fold {r['fold']}: {r['test_acc']:.4f}")
+
+        print(f"\nAccuracy promedio: {np.mean(accs):.4f} ± {np.std(accs):.4f}")
+        print(f"Accuracy mínimo: {np.min(accs):.4f}")
+        print(f"Accuracy máximo: {np.max(accs):.4f}")
+
+        # Classification report con TODOS los datos
+        print(f"\nClassification Report (todos los {len(all_labels_list)} videos):")
+        print(classification_report(all_labels_list, all_preds, target_names=class_names, zero_division=0))
+
+        print("\nConfusion Matrix (todos los videos):")
+        print(confusion_matrix(all_labels_list, all_preds))
+
+        # Entrenar modelo final con todos los datos para guardar
+        print(f"\n{'='*70}")
+        print("ENTRENANDO MODELO FINAL CON TODOS LOS DATOS")
+        print(f"{'='*70}")
+
+        set_seed(SEED)
+        train_files_final, val_files_final, train_labels_final, val_labels_final = train_test_split(
+            tensor_files.tolist(), labels.tolist(), test_size=0.15, random_state=SEED, stratify=labels
+        )
+
+        train_dataset = SkeletonDataset(
+            train_files_final, train_labels_final, max_frames=300,
+            augmentation=TRAINING_CONFIG['augmentation'], training=True
+        )
+        val_dataset = SkeletonDataset(
+            val_files_final, val_labels_final, max_frames=300,
+            augmentation=None, training=False
+        )
+
+        g = torch.Generator()
+        g.manual_seed(SEED)
+        train_loader = DataLoader(
+            train_dataset, batch_size=batch_size, shuffle=True,
+            num_workers=4, pin_memory=True, drop_last=True,
+            worker_init_fn=seed_worker, generator=g
+        )
+        val_loader = DataLoader(
+            val_dataset, batch_size=batch_size, shuffle=False,
+            num_workers=4, pin_memory=True
+        )
+
+        model = GestureDetectorLSTM(
+            input_size=INPUT_SIZE,
+            hidden_size=TRAINING_CONFIG['hidden_size'],
+            num_layers=TRAINING_CONFIG['num_layers'],
+            dropout=TRAINING_CONFIG['dropout'],
+            num_classes=num_classes,
+            num_attention_heads=TRAINING_CONFIG['num_attention_heads'],
+            fc_hidden_sizes=TRAINING_CONFIG['fc_hidden_sizes']
+        )
+
+        trainer = GestureDetectorTrainer(model, config=TRAINING_CONFIG)
+        trainer.train(train_loader, val_loader)
+        trainer.plot_history()
+
+    # ========================================================================
+    # ENTRENAMIENTO NORMAL (sin K-Fold)
+    # ========================================================================
+    else:
+        train_files, temp_files, train_labels, temp_labels = train_test_split(
+            tensor_files.tolist(), labels.tolist(), test_size=0.3, random_state=SEED, stratify=labels
+        )
+        val_files, test_files, val_labels, test_labels = train_test_split(
+            temp_files, temp_labels, test_size=0.5, random_state=SEED, stratify=temp_labels
+        )
+
+        print(f"\nSplit del dataset:")
+        print(f"  Train: {len(train_files)}, Val: {len(val_files)}, Test: {len(test_files)}")
+
+        train_dataset = SkeletonDataset(
+            train_files, train_labels, max_frames=300,
+            augmentation=TRAINING_CONFIG['augmentation'], training=True
+        )
+        val_dataset = SkeletonDataset(
+            val_files, val_labels, max_frames=300, augmentation=None, training=False
+        )
+        test_dataset = SkeletonDataset(
+            test_files, test_labels, max_frames=300, augmentation=None, training=False
+        )
+
+        g = torch.Generator()
+        g.manual_seed(SEED)
+
+        train_loader = DataLoader(
+            train_dataset, batch_size=batch_size, shuffle=True,
+            num_workers=4, pin_memory=True, drop_last=True,
+            worker_init_fn=seed_worker, generator=g
+        )
+        val_loader = DataLoader(
+            val_dataset, batch_size=batch_size, shuffle=False,
+            num_workers=4, pin_memory=True
+        )
+        test_loader = DataLoader(
+            test_dataset, batch_size=batch_size, shuffle=False,
+            num_workers=4, pin_memory=True
+        )
+
+        model = GestureDetectorLSTM(
+            input_size=INPUT_SIZE,
+            hidden_size=TRAINING_CONFIG['hidden_size'],
+            num_layers=TRAINING_CONFIG['num_layers'],
+            dropout=TRAINING_CONFIG['dropout'],
+            num_classes=num_classes,
+            num_attention_heads=TRAINING_CONFIG['num_attention_heads'],
+            fc_hidden_sizes=TRAINING_CONFIG['fc_hidden_sizes']
+        )
+
+        num_params = sum(p.numel() for p in model.parameters())
+        print(f"\nParámetros totales: {num_params:,}")
+        print(f"Número de clases: {num_classes}")
+
+        trainer = GestureDetectorTrainer(model, config=TRAINING_CONFIG)
+        trainer.train(train_loader, val_loader)
+        trainer.evaluate(test_loader, class_names)
+        trainer.plot_history()
 
     # Guardar configuración completa del modelo
+    num_params = sum(p.numel() for p in model.parameters())
     config = {
         'input_size': INPUT_SIZE,
         'hidden_size': TRAINING_CONFIG['hidden_size'],
@@ -1003,7 +1174,7 @@ def main():
         'dropout': TRAINING_CONFIG['dropout'],
         'num_attention_heads': TRAINING_CONFIG['num_attention_heads'],
         'fc_hidden_sizes': TRAINING_CONFIG['fc_hidden_sizes'],
-        'max_frames': train_dataset.max_frames,
+        'max_frames': 300,
         'num_params': num_params,
         'num_classes': num_classes,
         'classes': class_names,
